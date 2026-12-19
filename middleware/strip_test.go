@@ -327,3 +327,67 @@ func TestRedirectSlashes_PreventBackslashRelativeOpenRedirect(t *testing.T) {
 		})
 	}
 }
+
+// CVE-2026-122132 / GHSA-mqqf-5wvp-8fh8: browsers strip ASCII TAB/LF/CR from a URL before parsing it, so a
+// Location such as "/\t/evil.com" is followed as the protocol-relative "//evil.com". A path with a control
+// character must never produce a redirect.
+func TestRedirectSlashes_RejectsControlCharacters(t *testing.T) {
+	h := RedirectSlashes(http.NotFoundHandler())
+
+	for _, target := range []string{
+		"/%09/evil.com/", // TAB
+		"/%0A/evil.com/", // LF
+		"/%0D/evil.com/", // CR
+		"/%09%09/evil.com/",
+		"/%7F/evil.com/",   // DEL
+		"/%00/evil.com/",   // NUL
+		"/a/%09/evil.com/", // control character after the first segment
+	} {
+		t.Run(target, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://example.test"+target, nil)
+			rr := httptest.NewRecorder()
+
+			h.ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusBadRequest {
+				t.Fatalf("expected %d, got %d (Location %q)", http.StatusBadRequest, rr.Code, rr.Header().Get("Location"))
+			}
+			if loc := rr.Header().Get("Location"); loc != "" {
+				t.Fatalf("no redirect expected, got Location %q", loc)
+			}
+		})
+	}
+}
+
+// The Location stays a same-origin absolute path; characters a browser would drop or reinterpret are escaped.
+func TestRedirectSlashes_LocationIsSameOriginPath(t *testing.T) {
+	h := RedirectSlashes(http.NotFoundHandler())
+
+	tests := []struct{ target, want string }{
+		{"/accounts/someuser/", "/accounts/someuser"},
+		{"/accounts/someuser/?a=1&b=2", "/accounts/someuser?a=1&b=2"},
+		{"/a%20b/", "/a%20b"},
+		{"//evil.com/", "/evil.com"},
+		{`/\evil.com/`, "/evil.com"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.target, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://example.test"+tc.target, nil)
+			rr := httptest.NewRecorder()
+
+			h.ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusMovedPermanently {
+				t.Fatalf("expected %d, got %d", http.StatusMovedPermanently, rr.Code)
+			}
+			loc := rr.Header().Get("Location")
+			if loc != tc.want {
+				t.Fatalf("expected Location %q, got %q", tc.want, loc)
+			}
+			u, err := url.Parse(loc)
+			if err != nil || u.Host != "" || u.Scheme != "" || strings.HasPrefix(loc, "//") {
+				t.Fatalf("Location must be a same-origin path, got %q", loc)
+			}
+		})
+	}
+}

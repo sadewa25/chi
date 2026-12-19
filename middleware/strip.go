@@ -1,8 +1,8 @@
 package middleware
 
 import (
-	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -49,23 +49,36 @@ func RedirectSlashes(next http.Handler) http.Handler {
 		}
 
 		if len(path) > 1 && path[len(path)-1] == '/' {
+			// Refuse paths with an ASCII control character (C0 or DEL). Browsers strip TAB, LF and CR from a
+			// URL before parsing it, so a Location like "/\t/evil.com" would be followed as the
+			// protocol-relative "//evil.com" (CVE-2026-122132, bypass of the CVE-2025-69725 fix).
+			if strings.IndexFunc(path, isControlChar) != -1 {
+				http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+				return
+			}
+
 			// Normalize backslashes to forward slashes to prevent "/\evil.com" style redirects
 			// that some clients may interpret as protocol-relative.
 			path = strings.ReplaceAll(path, `\`, `/`)
 
 			// Collapse leading/trailing slashes and force a single leading slash.
-			path := "/" + strings.Trim(path, "/")
+			path = "/" + strings.Trim(path, "/")
 
-			if r.URL.RawQuery != "" {
-				path = fmt.Sprintf("%s?%s", path, r.URL.RawQuery)
-			}
-			http.Redirect(w, r, path, 301)
+			// Build the target as a path-only URL, so the Location is always a same-origin reference with
+			// its path escaped.
+			target := &url.URL{Path: path, RawQuery: r.URL.RawQuery}
+			http.Redirect(w, r, target.String(), http.StatusMovedPermanently)
 			return
 		}
 
 		next.ServeHTTP(w, r)
 	}
 	return http.HandlerFunc(fn)
+}
+
+// isControlChar reports whether r is an ASCII control character (C0 or DEL).
+func isControlChar(r rune) bool {
+	return r < 0x20 || r == 0x7f
 }
 
 // StripPrefix is a middleware that will strip the provided prefix from the
